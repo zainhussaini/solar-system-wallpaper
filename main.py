@@ -23,17 +23,44 @@ class WallpaperImage:
         self.draw_color = draw_color
         self.image = Image.new('RGBA', (image_width, image_height), background_color)
 
-    def add_stars(self, pxys):
-        # TODO: match actual stars and constellations
-        for px, py in pxys:
-            self.image.putpixel((int(px), int(py)), (255, 255, 255))
+    def add_stars(self, stars):
+        scale = self.image_height / 1440.0
+        base = np.array(self.image, dtype=np.float32)
 
-            # make 10% stars extra big
-            if np.random.uniform(0, 1) < 0.1:
-                for i in range(2):
-                    for j in range(2):
-                        if int(px+i) < self.image_width and int(py+j) < self.image_height:
-                            self.image.putpixel((int(px+i), int(py+j)), (255, 255, 255))
+        for px, py, mag, bv in stars:
+            if not (0 <= px < self.image_width and 0 <= py < self.image_height):
+                continue
+
+            # Subtle B-V spectral tint (blue-white -> white -> warm amber)
+            t_bv = max(0.0, min(1.0, (bv + 0.3) / 1.8))
+            cr = min(255.0, max(0.0, 255.0 * (0.82 + 0.18 * t_bv)))
+            cg = min(255.0, max(0.0, 255.0 * (0.90 + 0.08 * (1.0 - abs(t_bv - 0.35) * 2.0))))
+            cb = min(255.0, max(0.0, 255.0 * (1.00 - 0.25 * t_bv)))
+
+            # Continuous radius and brightness from apparent magnitude (Sirius -1.44 to catalog limit 8.0)
+            t_mag = max(0.0, min(1.0, (8.0 - mag) / 9.44))
+            r_px = (0.35 + 2.25 * (t_mag ** 1.65)) * scale
+            alpha = 0.28 + 0.72 * (t_mag ** 1.05)
+
+            x0 = max(0, int(np.floor(px - r_px - 0.5)))
+            x1 = min(self.image_width, int(np.ceil(px + r_px + 0.5)) + 1)
+            y0 = max(0, int(np.floor(py - r_px - 0.5)))
+            y1 = min(self.image_height, int(np.ceil(py + r_px + 0.5)) + 1)
+            if x0 >= x1 or y0 >= y1:
+                continue
+
+            ys = np.arange(y0, y1, dtype=np.float32)[:, None] - py
+            xs = np.arange(x0, x1, dtype=np.float32)[None, :] - px
+            dist = np.hypot(xs, ys)
+            cov = np.clip(r_px + 0.5 - dist, 0.0, 1.0) * alpha
+
+            region = base[y0:y1, x0:x1, :3]
+            inv = 1.0 - cov[..., None]
+            region[..., 0] = region[..., 0] * inv[..., 0] + cr * cov
+            region[..., 1] = region[..., 1] * inv[..., 0] + cg * cov
+            region[..., 2] = region[..., 2] * inv[..., 0] + cb * cov
+
+        self.image = Image.fromarray(np.clip(base, 0, 255).astype(np.uint8), 'RGBA')
 
     def draw_circle(self, pixel_x, pixel_y, pixel_r):
         antialias_scale = 8
@@ -43,18 +70,19 @@ class WallpaperImage:
         pixel_y = int(pixel_y + 0.5)
         pixel_r = int(pixel_r + 0.5)
 
-        upscale_size = 2*pixel_r*antialias_scale
+        size = 2*pixel_r + 1
+        upscale_size = size*antialias_scale
         mask = Image.new('RGBA', (upscale_size, upscale_size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(mask)
-        bound = (0, 0, upscale_size, upscale_size)
+        bound = (0, 0, upscale_size - 1, upscale_size - 1)
         draw.ellipse(bound, fill=self.draw_color, outline=self.background_color)
-        mask = mask.resize((2*pixel_r, 2*pixel_r), Image.ANTIALIAS)
+        mask = mask.resize((size, size), Image.Resampling.LANCZOS)
 
         bound = (
             pixel_x - pixel_r,
             pixel_y - pixel_r,
-            pixel_x + pixel_r,
-            pixel_y + pixel_r)
+            pixel_x + pixel_r + 1,
+            pixel_y + pixel_r + 1)
         self.image.paste(mask, box=bound, mask=mask)
 
     def draw_empty_circle(self, pixel_x, pixel_y, pixel_r, thickness):
@@ -65,47 +93,62 @@ class WallpaperImage:
         pixel_y = int(pixel_y + 0.5)
         pixel_r = int(pixel_r + 0.5)
 
-        upscale_size = 2*pixel_r*antialias_scale
+        size = 2*pixel_r + 1
+        upscale_size = size*antialias_scale
         mask = Image.new('RGBA', (upscale_size, upscale_size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(mask)
-        bound = (0, 0, upscale_size, upscale_size)
+        bound = (0, 0, upscale_size - 1, upscale_size - 1)
         draw.ellipse(bound, fill=self.draw_color, outline=self.background_color)
+        pad = round(antialias_scale*thickness)
         bound = (
-            antialias_scale*thickness,
-            antialias_scale*thickness,
-            upscale_size - antialias_scale*thickness,
-            upscale_size - antialias_scale*thickness)
+            pad,
+            pad,
+            upscale_size - 1 - pad,
+            upscale_size - 1 - pad)
         draw.ellipse(bound, fill=(0, 0, 0, 0), outline=(0, 0, 0, 0))
-        mask = mask.resize((2*pixel_r, 2*pixel_r), Image.ANTIALIAS)
+        mask = mask.resize((size, size), Image.Resampling.LANCZOS)
 
         bound = (
             pixel_x - pixel_r,
             pixel_y - pixel_r,
-            pixel_x + pixel_r,
-            pixel_y + pixel_r)
+            pixel_x + pixel_r + 1,
+            pixel_y + pixel_r + 1)
         self.image.paste(mask, box=bound, mask=mask)
 
-    def draw_scale_horizontal(self, pixels_x, height_ones, height_tens):
-        draw = ImageDraw.Draw(self.image)
-        for i, pixel_x in enumerate(pixels_x):
-            height = height_tens if i%10 == 0 else height_ones
-            draw.line((
-                pixel_x, self.image_height/2 - height/2,
-                pixel_x, self.image_height/2 + height/2),
-                fill="white")
-        draw.line((0, self.image_height/2, self.image_width, self.image_height/2), fill="white")
+    def draw_scale_horizontal(self, major_pixels_x, minor_pixels_x, height_minor, height_major,
+                              axis_color=(255, 255, 255, 128), minor_color=(255, 255, 255, 85)):
+        overlay = Image.new('RGBA', (self.image_width, self.image_height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        line_width = max(1, 2 * round((self.image_height / 1440 - 1) / 2) + 1)
+        cy = self.image_height // 2
+        half_minor = round(height_minor / 2)
+        half_major = round(height_major / 2)
+        for pixel_x in minor_pixels_x:
+            tx = int(pixel_x + 0.5)
+            draw.line((tx, cy - half_minor, tx, cy + half_minor), fill=minor_color, width=line_width)
+        for pixel_x in major_pixels_x:
+            tx = int(pixel_x + 0.5)
+            draw.line((tx, cy - half_major, tx, cy + half_major), fill=axis_color, width=line_width)
+        draw.line((0, cy, self.image_width - 1, cy), fill=axis_color, width=line_width)
+        self.image = Image.alpha_composite(self.image, overlay)
 
-    def draw_scale_vertical(self, pixel_x, pixels_y, height_ones, height_tens):
-        draw = ImageDraw.Draw(self.image)
+    def draw_scale_vertical(self, pixel_x, pixels_y, height_ones, height_tens,
+                            axis_color=(255, 255, 255, 128), minor_color=(255, 255, 255, 85)):
+        overlay = Image.new('RGBA', (self.image_width, self.image_height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        line_width = max(1, 2 * round((self.image_height / 1440 - 1) / 2) + 1)
+        cx = int(pixel_x + 0.5)
+        cy = self.image_height // 2
         for i, pixel_y in enumerate(pixels_y):
-            height = height_tens if i%10 == 0 else height_ones
-            # draw twice, one for above center and one for below
-            for pixel_y in [pixel_y, -pixel_y]:
-                draw.line((
-                    pixel_x + height/2, self.image_height/2 + pixel_y,
-                    pixel_x - height/2, self.image_height/2 + pixel_y),
-                    fill="white")
-        draw.line((pixel_x, 0, pixel_x, self.image_height), fill="white")
+            is_major = i%10 == 0
+            half = round((height_tens if is_major else height_ones) / 2)
+            color = axis_color if is_major else minor_color
+            ty = int(pixel_y + 0.5)
+            offsets = (0,) if ty == 0 else (ty, -ty)
+            for offset in offsets:
+                draw.line((cx - half, cy + offset, cx + half, cy + offset), fill=color, width=line_width)
+        draw.line((cx, 0, cx, self.image_height - 1), fill=axis_color, width=line_width)
+        self.image = Image.alpha_composite(self.image, overlay)
 
     def show(self):
         self.image.show()
@@ -147,33 +190,23 @@ class CoordinateMapper:
 
     def calc_x(self, px1, ax1, px2, ax2):
         """Calculates x scaling with two pairs of pixel values and actual values"""
-        if ax1 == 0 or ax2 == 0:
-            raise Exception("Do not use ax1 = 0 or ax2 = 0 for calc_x")
+        if ax1 <= 0 or ax2 <= 0 or ax1 == ax2:
+            raise Exception("Use distinct positive ax1 and ax2 values for calc_x")
+        if px1 <= self.dx or px2 <= self.dx:
+            raise Exception("Use px1 and px2 greater than dx for calc_x")
 
-        A = np.array([
-            [1/np.log(ax1), 1],
-            [1/np.log(ax2), 1]])
-        b = np.array([
-            [np.log(px1-self.dx)/np.log(ax1)],
-            [np.log(px2-self.dx)/np.log(ax2)]])
-        res = np.linalg.inv(A) @ b
-        self.sx = np.exp(res[0][0])
-        self.ex = res[1][0]
+        self.ex = np.log((px2 - self.dx) / (px1 - self.dx)) / np.log(ax2 / ax1)
+        self.sx = (px1 - self.dx) / np.power(ax1, self.ex)
 
     def calc_y(self, py1, ay1, py2, ay2):
         """Calculates y scaling with two pairs of pixel values and actual values."""
-        if ay1 == 0 or ay2 == 0:
-            raise Exception("Do not use ay1 = 0 or ay2 = 0 for calc_y")
+        if ay1 <= 0 or ay2 <= 0 or ay1 == ay2:
+            raise Exception("Use distinct positive ay1 and ay2 values for calc_y")
+        if py1 <= self.dy or py2 <= self.dy:
+            raise Exception("Use py1 and py2 greater than dy for calc_y")
 
-        A = np.array([
-            [1/np.log(ay1), 1],
-            [1/np.log(ay2), 1]])
-        b = np.array([
-            [np.log(py1-self.dy)/np.log(ay1)],
-            [np.log(py2-self.dy)/np.log(ay2)]])
-        res = np.linalg.inv(A) @ b
-        self.sy = np.exp(res[0][0])
-        self.ey = res[1][0]
+        self.ey = np.log((py2 - self.dy) / (py1 - self.dy)) / np.log(ay2 / ay1)
+        self.sy = (py1 - self.dy) / np.power(ay1, self.ey)
 
     def pixel_to_real(self, px, py, pr):
         if not self.is_ready():
@@ -189,7 +222,7 @@ class CoordinateMapper:
         else:
             ay = -np.power((self.dy - py)/self.sy, 1/self.ey)
 
-        ar = np.power(py/self.sy, 1/self.ey)
+        ar = np.power(pr/self.sy, 1/self.ey)
         return (ax, ay, ar)
 
     def real_to_pixel(self, ax, ay, ar):
@@ -242,18 +275,10 @@ def generate_wallpaper(width, height):
     # TODO: add checks to make sure nothing overlaps with set parameters
     # all of these are in pixels
     SUN_R = height/6 # radius of sun
+    MARGIN_X = SUN_R # horizontal margin from image borders to Sun's left edge and Neptune's right edge
+    SUN_CENTER_X = MARGIN_X + SUN_R
     IAPETUS_Y = height*5/12 # distance of iapetus (furthest moon) along y axis of image from center
-    NEPTUNE_X = width - SUN_R*2 # distance of neptune (furthest planet) from sun center along x axis
     EMPTY_CIRCLE_THICKNESS = height/120
-
-    # average 1 star in 32x32 grid
-    NUM_STARS = int(width*height/1024)
-
-    # all of these are in pixels
-    X_TICKS_HEIGHT_ONES = height/72
-    X_TICKS_HEIGHT_TENS = height/30
-    Y_TICKS_HEIGHT_ONES = height/72
-    Y_TICKS_HEIGHT_TENS = height/30
 
     background_color = (1, 28, 44)
     draw_color = (249, 123, 35)
@@ -263,14 +288,25 @@ def generate_wallpaper(width, height):
 
 
     """ initialize mapper """
-    mapper = CoordinateMapper(SUN_R, height/2)
+    mapper = CoordinateMapper(SUN_CENTER_X, height/2)
 
-    mapper.calc_x(
-        SUN_R*2, df_planets["RADIUS (km)"]["Sun"],
-        SUN_R + NEPTUNE_X, df_planets["DIST FROM SUN (km)"]["Neptune"])
     mapper.calc_y(
         height/2 + SUN_R, df_planets["RADIUS (km)"]["Sun"],
         height/2 + IAPETUS_Y, df_moons["DIST FROM PLANET (km)"]["Iapetus"])
+
+    # tick sizes in pixels derived from Earth's rendered radius (minor = half of major)
+    earth_pr = mapper.sy * np.power(df_planets["RADIUS (km)"]["Earth"], mapper.ey)
+    X_TICKS_HEIGHT_ONES = earth_pr
+    X_TICKS_HEIGHT_TENS = earth_pr * 2
+    Y_TICKS_HEIGHT_ONES = earth_pr
+    Y_TICKS_HEIGHT_TENS = earth_pr * 2
+
+    neptune_pr = mapper.sy * np.power(df_planets["RADIUS (km)"]["Neptune"], mapper.ey)
+    neptune_center_x = width - MARGIN_X - neptune_pr
+
+    mapper.calc_x(
+        SUN_CENTER_X + SUN_R, df_planets["RADIUS (km)"]["Sun"],
+        neptune_center_x, df_planets["DIST FROM SUN (km)"]["Neptune"])
     # use same scaling as x axis
     # mapper.calc_y(
     #     height/2 + SUN_R + MERCURY_X, df_planets["DIST FROM SUN (km)"]["Mercury"],
@@ -279,31 +315,26 @@ def generate_wallpaper(width, height):
     """ make image """
     image = WallpaperImage(width, height, background_color, draw_color)
 
-    # draw stars
-    np.random.seed(0)
+    # draw real ecliptic stars distorted by the same power-law scale
+    # Scale limiting magnitude with image area so larger resolutions / prints reveal fainter stars
+    LAT_MAX = 60.0 # degrees above/below the ecliptic plane
+    mag_limit = min(8.0, 6.0 + 1.45 * np.log10((width * height) / (3440 * 1440)))
+    df_stars = pd.read_csv('data/stars.csv')
     axmin, aymin, _ = mapper.pixel_to_real(0, 0, 0)
     axmax, aymax, _ = mapper.pixel_to_real(width, height, 0)
-    axs = np.random.uniform(axmin, axmax, NUM_STARS)
-    ays = np.random.uniform(aymin, aymax, NUM_STARS)
-    pxys = []
-    for i in range(NUM_STARS):
-        px, py, _ = mapper.real_to_pixel(axs[i], ays[i], 0)
-        pxys.append((px, py))
-    image.add_stars(pxys)
-
-    # draw horizontal scale
-    ones_x = 5e7
-    max_ax = mapper.pixel_to_real(width, mapper.dy, 0)[0]
-    axs = np.arange(0, max_ax, ones_x)
-    pxs = [mapper.real_to_pixel(ax, 0, 0)[0] for ax in axs]
-    image.draw_scale_horizontal(pxs, X_TICKS_HEIGHT_ONES, X_TICKS_HEIGHT_TENS)
-
-    # draw vertical scale
-    ones_y = 2e5
-    max_ay = mapper.pixel_to_real(mapper.dx, width, 0)[1]
-    ays = np.arange(0, max_ay, ones_y)
-    pys = [mapper.real_to_pixel(0, ay, 0)[1] - height/2 for ay in ays]
-    image.draw_scale_vertical(mapper.dx, pys, Y_TICKS_HEIGHT_ONES, Y_TICKS_HEIGHT_TENS)
+    stars = []
+    for lon, lat, mag, bv in zip(
+            df_stars["ECL_LON (deg)"],
+            df_stars["ECL_LAT (deg)"],
+            df_stars["MAG"],
+            df_stars["BV"]):
+        if abs(lat) > LAT_MAX or mag > mag_limit:
+            continue
+        ax = axmin + (lon / 360.0) * (axmax - axmin)
+        ay = -(lat / LAT_MAX) * aymax # north (+lat) points upward
+        px, py, _ = mapper.real_to_pixel(ax, ay, 0)
+        stars.append((px, py, mag, bv))
+    image.add_stars(stars)
 
     # draw planets + moons
     for ax, ay, ar, solid in circles:
@@ -312,6 +343,24 @@ def generate_wallpaper(width, height):
             image.draw_circle(px, py, pr)
         else:
             image.draw_empty_circle(px, py, pr, EMPTY_CIRCLE_THICKNESS)
+
+    # draw horizontal scale (1 AU major ticks; 0.1 AU sub-ticks from 0 to 10 AU)
+    AU_KM = 149597870.7
+    SUBTICK_MAX_AU = 10
+    max_ax = mapper.pixel_to_real(width, mapper.dy, 0)[0]
+    max_au = max_ax / AU_KM
+    minor_axs = [i * 0.1 * AU_KM for i in range(int(min(max_au, SUBTICK_MAX_AU) * 10) + 1) if i % 10 != 0 and i * 0.1 < max_au]
+    major_axs = np.arange(0, max_au, 1.0) * AU_KM
+    minor_pxs = [mapper.real_to_pixel(ax, 0, 0)[0] for ax in minor_axs]
+    major_pxs = [mapper.real_to_pixel(ax, 0, 0)[0] for ax in major_axs]
+    image.draw_scale_horizontal(major_pxs, minor_pxs, X_TICKS_HEIGHT_ONES, X_TICKS_HEIGHT_TENS)
+
+    # draw vertical scale (1 R_sun major ticks; 0.1 R_sun sub-ticks throughout)
+    SUN_R_KM = df_planets["RADIUS (km)"]["Sun"]
+    max_ay = mapper.pixel_to_real(mapper.dx, height, 0)[1]
+    ays = np.arange(0, max_ay / SUN_R_KM, 0.1) * SUN_R_KM
+    pys = [mapper.real_to_pixel(0, ay, 0)[1] - height/2 for ay in ays]
+    image.draw_scale_vertical(mapper.dx, pys, Y_TICKS_HEIGHT_ONES, Y_TICKS_HEIGHT_TENS)
 
     return image
 
